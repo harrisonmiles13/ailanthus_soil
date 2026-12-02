@@ -1,0 +1,600 @@
+---
+title: "Soil-mediated effects of Verticillium wilt-induced Ailanthus altissima decline on neighboring plant germination and early growth"
+subtitle: "Analysis for IPSM-D-26-00038 (third revision)"
+date: "2026-12-02"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    self_contained: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+# Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(readxl); library(dplyr); library(tidyr); library(ggplot2); library(ggrepel)
+  library(lme4); library(lmerTest); library(glmmTMB); library(knitr); library(sf)
+})
+```
+
+```{r constants}
+DATA_FILE  <- "bioassay_data_v_final.xlsx"
+FIG_DIR    <- "figures"
+dir.create(FIG_DIR, showWarnings = FALSE)
+
+ALPHA      <- 2
+BETA       <- 0.15
+DIST_FLOOR <- 0.5
+ALPHA_GRID <- c(0, 1, 2)
+BETA_GRID  <- c(0.05, 0.10, 0.15, 0.20, 0.30, 0.50)
+
+SEEDS      <- c(bes = 10, jg = 100, wsr = 40, yar = 40)
+SPECIES    <- names(SEEDS)
+SP_NAME    <- c(bes = "Rudbeckia hirta", jg = "Sorghum halepense",
+                wsr = "Ageratina altissima", yar = "Achillea millefolium")
+SP_COMMON  <- c(bes = "Black-eyed Susan", jg = "Johnsongrass",
+                wsr = "White snakeroot", yar = "Yarrow")
+RESPONSES  <- c(length = "total_avg", ratio = "ratio_avg", germination = "germ_perc")
+RESP_LABEL <- c(length = "Total length", ratio = "Root:shoot ratio", germination = "Germination")
+
+TREATMENT_TO_PLOT <- c(vnaa140_2019    = "attenuated",
+                       vnaa140_2023    = "virulent",
+                       vnaa140_control = "no_fungus_control")
+PLOT_LABEL <- c(no_fungus_control = "No-fungus control",
+                attenuated        = "Formerly attenuated strain",
+                virulent          = "Virulent strain")
+PLOT_ORDER <- unname(PLOT_LABEL)
+PLOT_COLORS <- c("No-fungus control"          = "#0072B2",
+                 "Formerly attenuated strain" = "#D55E00",
+                 "Virulent strain"            = "#009E73")
+MONTH_SHAPES <- c(may = 17, july = 16, september = 15)
+LAB_ANI <- expression("Disease-influence index ("*ANI[disease]*")")
+
+polar_to_xy <- function(distance, bearing) {
+  bearing  <- ifelse(is.na(bearing),  0, bearing)
+  distance <- ifelse(is.na(distance), 0, distance)
+  rad <- bearing * pi / 180
+  list(x = distance * sin(rad), y = distance * cos(rad))
+}
+```
+
+Okabe-Ito colors distinguish plots; plots are also separated by facet or by fitted line, and sampling month by point shape.
+
+```{r theme}
+theme_ms <- function(base_size = 16, legend = "bottom") {
+  theme_bw(base_size = base_size) +
+    theme(axis.title        = element_text(size = rel(1.00), colour = "grey15"),
+          axis.text         = element_text(size = rel(0.82), colour = "grey25"),
+          strip.text        = element_text(size = rel(0.92), face = "bold", colour = "grey10",
+                                           margin = margin(5, 5, 5, 5)),
+          strip.background  = element_rect(fill = "grey92", colour = NA),
+          panel.grid.minor  = element_blank(),
+          panel.grid.major  = element_line(colour = "grey90"),
+          panel.spacing     = unit(1.1, "lines"),
+          legend.position   = legend,
+          legend.box        = "vertical",
+          legend.box.just   = "center",
+          legend.title      = element_text(size = rel(0.88), face = "bold"),
+          legend.text       = element_text(size = rel(0.82)),
+          legend.key        = element_blank(),
+          legend.background = element_blank(),
+          plot.margin       = margin(10, 16, 8, 10))
+}
+```
+
+# Data
+
+`tree_data`: one row per mapped *Ailanthus* stem with polar position from plot center, DBH, and disease severity (1–6) before inoculation and at 1–4 months after inoculation. `bioassay_primary`: one row per pooled soil sample (plot × station × collection date) with soil chemistry for the May collection and per-tray bioassay responses. Rows with treatment `neg_control` are excluded from all analyses.
+
+```{r data}
+trees <- read_excel(DATA_FILE, "tree_data") %>%
+  mutate(tx = polar_to_xy(Distance_m, Bearing)$x,
+         ty = polar_to_xy(Distance_m, Bearing)$y)
+
+soil <- read_excel(DATA_FILE, "bioassay_primary") %>%
+  filter(treatment != "neg_control") %>%
+  mutate(plot    = unname(TREATMENT_TO_PLOT[treatment]),
+         sx      = polar_to_xy(distance, bearing)$x,
+         sy      = polar_to_xy(distance, bearing)$y,
+         station = paste(plot, ifelse(distance == 0, "center", paste0("b", bearing)), sep = "_"))
+
+stopifnot(nrow(soil) == 45, n_distinct(soil$station) == 15, all(table(soil$station) == 3))
+
+design <- data.frame(
+  quantity = c("Mapped stems", "Plots", "Stations per plot", "Collection dates",
+               "Pooled soil samples", "Bioassay cells"),
+  value    = c(nrow(trees), n_distinct(soil$plot), n_distinct(soil$station) / n_distinct(soil$plot),
+               n_distinct(soil$month), nrow(soil), nrow(soil) * length(SPECIES)))
+kable(design)
+
+trees %>% group_by(Plot) %>%
+  summarise(stems = n(), stems_dbh_ge_8cm = sum(dbh_cm >= 8),
+            dbh_min = min(dbh_cm), dbh_max = max(dbh_cm)) %>%
+  kable(digits = 1)
+```
+
+# Soil characteristics (Table 2)
+
+Mean (range) across the five stations per plot, May (inoculation) collection.
+
+```{r table2}
+CHEM <- c(pH = "Water pH", BpH = "Buffer pH", P_ppm = "P (ppm)", K_ppm = "K (ppm)",
+          Ca_ppm = "Ca (ppm)", Mg_ppm = "Mg (ppm)", Zn_ppm = "Zn (ppm)", Mn_ppm = "Mn (ppm)",
+          Cu_ppm = "Cu (ppm)", Fe_ppm = "Fe (ppm)", B_ppm = "B (ppm)",
+          perc_OM = "Organic matter (%)", SS_ppm = "Soluble salts (ppm)",
+          CEC_meq_100g = "CEC (meq 100 g⁻¹)", perc_Base_Sat = "Base saturation (%)")
+
+chem <- soil %>% filter(month == "may")
+stopifnot(nrow(chem) == 15, !anyNA(chem[names(CHEM)]))
+
+chem_long <- chem %>%
+  select(plot, all_of(names(CHEM))) %>%
+  pivot_longer(-plot, names_to = "variable") %>%
+  group_by(variable, plot) %>%
+  summarise(mean = mean(value), min = min(value), max = max(value), .groups = "drop")
+
+DIGITS <- data.frame(variable = names(CHEM),
+                     d_mean  = c(2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 1),
+                     d_range = c(2, 2, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1))
+
+table2 <- chem_long %>%
+  left_join(DIGITS, by = "variable") %>%
+  mutate(cell = sprintf("%s (%s–%s)", mapply(formatC, mean, format = "f", digits = d_mean),
+                        mapply(formatC, min, format = "f", digits = d_range),
+                        mapply(formatC, max, format = "f", digits = d_range)),
+         plot = factor(unname(PLOT_LABEL[plot]), levels = PLOT_ORDER),
+         Variable = factor(unname(CHEM[variable]), levels = CHEM)) %>%
+  select(Variable, plot, cell) %>%
+  pivot_wider(names_from = plot, values_from = cell) %>%
+  select(Variable, all_of(PLOT_ORDER)) %>%
+  arrange(Variable)
+kable(table2, col.names = c("Variable", "Control", "Formerly attenuated", "Virulent"))
+```
+
+# Disease progress
+
+Baseline-adjusted severity $y_{i,k} = \max(s_{i,k} - s_{i,0}, 0)$ accumulated by the trapezoidal rule with $\Delta t = 1$ month.
+
+```{r audpc}
+score_cols <- c("disease_initial", paste0("disease_", 1:4, "_mai"))
+S <- as.matrix(trees[score_cols])
+Y <- pmax(S - S[, 1], 0)
+audpc <- sapply(1:4, function(t) rowSums((Y[, 1:t, drop = FALSE] + Y[, 2:(t + 1), drop = FALSE]) / 2))
+colnames(audpc) <- paste0("audpc_", 1:4, "mai")
+trees <- bind_cols(trees, as.data.frame(audpc))
+
+stopifnot(max(abs(audpc - as.matrix(trees[paste0("audpc_adj_", 1:4, "mai")]))) == 0)
+
+trees %>% group_by(Plot) %>%
+  summarise(symptomatic_3mai = sum(disease_3_mai > 1), symptomatic_4mai = sum(disease_4_mai > 1),
+            dead_4mai = sum(disease_4_mai == 6), mean_audpc_4mai = mean(audpc_4mai)) %>%
+  kable(digits = 2)
+```
+
+Symptomatic stems in the no-fungus control plot:
+
+```{r control_stems}
+ctrl_sympt <- trees %>% filter(Plot == "no_fungus_control", disease_4_mai > 1) %>%
+  select(Tree_num, Distance_m, Bearing, dbh_cm, all_of(score_cols), audpc_4mai)
+kable(ctrl_sympt, digits = 2)
+```
+
+# Disease-weighted neighborhood index
+
+$ANI_{disease,j} = \sum_i AUDPC_i(t) \cdot DBH_i^{\alpha} \cdot e^{-\beta d_{ij}}$, summed over stems in the same plot, with $\alpha$ = `r ALPHA`, $\beta$ = `r BETA` m⁻¹ (mean reach $1/\beta$ = `r sprintf("%.1f", 1 / BETA)` m) and $d_{ij}$ floored at `r DIST_FLOOR` m. The index is time-matched to collection date: May = 0, July = AUDPC through 2 months, September = AUDPC through 4 months after inoculation.
+
+```{r ani}
+ani_at <- function(plot, sx, sy, audpc_col, alpha = ALPHA, beta = BETA) {
+  pt <- trees[trees$Plot == plot, ]
+  d  <- pmax(sqrt((pt$tx - sx)^2 + (pt$ty - sy)^2), DIST_FLOOR)
+  sum(pt[[audpc_col]] * pt$dbh_cm^alpha * exp(-beta * d))
+}
+ani_tm_at <- function(alpha, beta) {
+  i2 <- mapply(function(p, x, y) ani_at(p, x, y, "audpc_2mai", alpha, beta), soil$plot, soil$sx, soil$sy)
+  i4 <- mapply(function(p, x, y) ani_at(p, x, y, "audpc_4mai", alpha, beta), soil$plot, soil$sx, soil$sy)
+  ifelse(soil$month == "may", 0, ifelse(soil$month == "july", i2, i4))
+}
+
+soil$ani_tm <- ani_tm_at(ALPHA, BETA)
+
+dat <- soil %>%
+  mutate(station = factor(station), plot = factor(plot),
+         month = factor(month, levels = c("may", "july", "september")),
+         z_ani = as.numeric(scale(ani_tm)))
+
+ani_cell <- dat %>% group_by(plot, month) %>%
+  summarise(mean = mean(ani_tm), sd = sd(ani_tm), min = min(ani_tm), max = max(ani_tm),
+            .groups = "drop")
+kable(ani_cell, digits = 1)
+
+ctrl_sep <- ani_cell %>% filter(plot == "no_fungus_control", month == "september")
+```
+
+No-fungus control plot, September: $ANI_{disease}$ = `r format(round(ctrl_sep$min), big.mark = ",")`–`r format(round(ctrl_sep$max), big.mark = ",")` across its five stations.
+
+# Bioassay models (Table 1)
+
+For each species and response: null `y ~ plot + month + (1 | station)` against `y ~ plot + month + z_ani + (1 | station)`. Length and root:shoot ratio: Gaussian LMM; slope from the REML fit with Satterthwaite df; AICc from ML fits. Germination: beta-binomial GLMM on seed counts with Wald z. ΔAICc = AICc(null) − AICc(disease influence).
+
+```{r model_functions}
+aicc_ll <- function(ll, n) {
+  k <- attr(ll, "df")
+  as.numeric(-2 * ll + 2 * k + (2 * k * (k + 1)) / (n - k - 1))
+}
+
+fit_gauss <- function(df) {
+  m0 <- lmer(y ~ plot + month + (1 | station), data = df, REML = FALSE)
+  m1 <- lmer(y ~ plot + month + z_ani + (1 | station), data = df, REML = FALSE)
+  mr <- lmerTest::lmer(y ~ plot + month + z_ani + (1 | station), data = df, REML = TRUE)
+  co <- summary(mr, ddf = "Satterthwaite")$coefficients["z_ani", ]
+  vc <- as.data.frame(VarCorr(mr))
+  data.frame(family = "Gaussian LMM", n = nrow(df),
+             slope = co[["Estimate"]], se = co[["Std. Error"]], df = co[["df"]],
+             statistic = co[["t value"]], p = co[["Pr(>|t|)"]],
+             dAICc = aicc_ll(logLik(m0), nrow(df)) - aicc_ll(logLik(m1), nrow(df)),
+             station_var = vc$vcov[vc$grp == "station"],
+             singular = isSingular(mr) || isSingular(m1))
+}
+
+fit_betabin <- function(df) {
+  m0 <- glmmTMB(cbind(germ, fail) ~ plot + month + (1 | station), family = betabinomial, data = df)
+  m1 <- glmmTMB(cbind(germ, fail) ~ plot + month + z_ani + (1 | station), family = betabinomial, data = df)
+  co <- summary(m1)$coefficients$cond["z_ani", ]
+  sv <- VarCorr(m1)$cond$station[1, 1]
+  ok <- isTRUE(m1$sdr$pdHess) && isTRUE(m0$sdr$pdHess)
+  data.frame(family = "beta-binomial GLMM", n = nrow(df),
+             slope = co[["Estimate"]], se = co[["Std. Error"]], df = NA_real_,
+             statistic = co[["z value"]], p = co[["Pr(>|z|)"]],
+             dAICc = aicc_ll(logLik(m0), nrow(df)) - aicc_ll(logLik(m1), nrow(df)),
+             station_var = sv, singular = sv < 1e-6 || !ok)
+}
+
+response_data <- function(d, s, r) {
+  y  <- d[[paste0(s, "_", RESPONSES[[r]])]]
+  df <- d[!is.na(y), ]
+  if (r == "germination") {
+    df$germ <- round(y[!is.na(y)] * SEEDS[[s]]); df$fail <- SEEDS[[s]] - df$germ
+  } else df$y <- y[!is.na(y)]
+  df
+}
+
+fit_all <- function(d) {
+  out <- list()
+  for (s in SPECIES) for (r in names(RESPONSES)) {
+    df  <- response_data(d, s, r)
+    res <- suppressMessages(suppressWarnings(
+      if (r == "germination") fit_betabin(df) else fit_gauss(df)))
+    out[[length(out) + 1]] <- cbind(species = s, response = r, res)
+  }
+  do.call(rbind, out)
+}
+```
+
+```{r fit_primary}
+prim <- fit_all(dat)
+kable(prim, digits = 4, row.names = FALSE)
+```
+
+```{r table1}
+fmt_var <- function(v) ifelse(v >= 1, sprintf("%.2f", v), sprintf("%.3f", v))
+table1 <- prim %>%
+  transmute(Species = SP_NAME[species], Response = RESP_LABEL[response], n,
+            `Slope (per SD)` = sprintf("%.3f", slope), SE = sprintf("%.3f", se),
+            `Test statistic` = sprintf("%.2f", statistic), p = sprintf("%.3f", p),
+            `ΔAICc` = sprintf("%.2f", dAICc), `Station var.` = fmt_var(station_var))
+kable(table1, row.names = FALSE)
+```
+
+```{r primary_summary}
+p_min  <- tapply(prim$p, prim$response, min)
+n_rng  <- range(prim$n[prim$response != "germination"])
+var_zero <- sum(round(prim$station_var, 3) == 0)
+var_near <- sum(prim$station_var < 0.05 & round(prim$station_var, 3) > 0)
+```
+
+- Associations with p < 0.05: `r sum(prim$p < 0.05)` of `r nrow(prim)`.
+- Smallest p: total length `r sprintf("%.4f", p_min[["length"]])`, root-to-shoot ratio `r sprintf("%.4f", p_min[["ratio"]])`, germination `r sprintf("%.4f", p_min[["germination"]])`.
+- Null model preferred (ΔAICc < 0) in `r sum(prim$dAICc < 0)` of `r nrow(prim)`; ΔAICc = `r sprintf("%.2f", min(prim$dAICc))` to `r sprintf("%.2f", max(prim$dAICc))`.
+- Station variance 0.000 at three decimals in `r var_zero` models and between 0.000 and 0.05 in `r var_near` (`r paste(sprintf("%.3f", sort(prim$station_var[prim$station_var < 0.05 & round(prim$station_var, 3) > 0])), collapse = ", ")`).
+- Length and ratio n = `r n_rng[1]`–`r n_rng[2]`; germination n = `r unique(prim$n[prim$response == "germination"])`.
+
+# Kernel sensitivity
+
+All twelve models refit under each of `r length(ALPHA_GRID) * length(BETA_GRID)` kernels ($\alpha$ = `r paste(ALPHA_GRID, collapse = ", ")`; $\beta$ = `r paste(BETA_GRID, collapse = ", ")` m⁻¹).
+
+```{r sweep}
+sweep <- list()
+for (a in ALPHA_GRID) for (b in BETA_GRID) {
+  dk <- dat
+  dk$z_ani <- as.numeric(scale(ani_tm_at(a, b)))
+  sweep[[length(sweep) + 1]] <- cbind(alpha = a, beta = b, fit_all(dk))
+}
+sweep <- do.call(rbind, sweep)
+
+anchor <- merge(sweep[sweep$alpha == ALPHA & sweep$beta == BETA, ], prim,
+                by = c("species", "response"))
+stopifnot(max(abs(anchor$slope.x - anchor$slope.y)) < 1e-8)
+
+sweep %>% group_by(species, response) %>%
+  summarise(p_min = min(p), p_max = max(p), dAICc_min = min(dAICc), dAICc_max = max(dAICc),
+            n_p_below_0.05 = sum(p < 0.05), n_dAICc_positive = sum(dAICc > 0),
+            n_singular = sum(singular), .groups = "drop") %>%
+  arrange(match(species, SPECIES), match(response, names(RESPONSES))) %>%
+  kable(digits = 3)
+
+sig_sweep <- sweep[sweep$p < 0.05, ]
+kable(sig_sweep[, c("alpha", "beta", "species", "response", "slope", "p", "dAICc")],
+      digits = 3, row.names = FALSE)
+```
+
+Fits: `r nrow(sweep)`; p < 0.05: `r nrow(sig_sweep)` (p = `r paste(sprintf("%.4f", sig_sweep$p), collapse = " and ")`); largest ΔAICc among those: `r sprintf("%.2f", max(sig_sweep$dAICc))`.
+
+# Figures
+
+## Figure 2
+
+```{r figure2, fig.width = 10, fig.height = 7.2}
+ctrl_center <- c(lat = 37.31736, lon = -76.88526)
+m_per_deg <- function(lat) {
+  phi <- lat * pi / 180
+  list(lat = 111132.92 - 559.82 * cos(2 * phi) + 1.175 * cos(4 * phi) - 0.0023 * cos(6 * phi),
+       lon = 111412.84 * cos(phi) - 93.5 * cos(3 * phi) + 0.118 * cos(5 * phi))
+}
+to_lonlat <- function(east, north) {
+  m <- m_per_deg(ctrl_center[["lat"]])
+  data.frame(lon = ctrl_center[["lon"]] + east / m$lon, lat = ctrl_center[["lat"]] + north / m$lat)
+}
+
+f2_trees <- trees %>% filter(Plot == "no_fungus_control") %>%
+  mutate(disease_sep = disease_4_mai) %>% bind_cols(to_lonlat(.$tx, .$ty)) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326)
+f2_soil <- soil %>% filter(plot == "no_fungus_control") %>% distinct(sx, sy) %>%
+  bind_cols(to_lonlat(.$sx, .$sy)) %>% st_as_sf(coords = c("lon", "lat"), crs = 4326)
+f2_center <- st_as_sf(data.frame(lon = ctrl_center[["lon"]], lat = ctrl_center[["lat"]]),
+                      coords = c("lon", "lat"), crs = 4326)
+f2_ring <- f2_center %>% st_transform(3857) %>%
+  st_buffer(10 / cos(ctrl_center[["lat"]] * pi / 180)) %>% st_transform(4326)
+
+bb <- st_bbox(c(st_geometry(f2_trees), st_geometry(f2_soil), st_geometry(f2_center))) %>%
+  st_as_sfc() %>% st_transform(3857) %>% st_buffer(4 / cos(ctrl_center[["lat"]] * pi / 180)) %>%
+  st_transform(4326) %>% st_bbox()
+mid <- m_per_deg(mean(c(bb[["ymin"]], bb[["ymax"]])))
+W <- bb[["xmax"]] - bb[["xmin"]]; H <- bb[["ymax"]] - bb[["ymin"]]
+ax <- bb[["xmin"]] + 0.05 * W; ay0 <- bb[["ymin"]] + 0.08 * H; ay1 <- ay0 + 0.07 * H
+nice  <- c(1, 2, 5, 10, 20, 25, 50, 100, 200, 500)
+bar_m <- nice[which.min(abs(nice - 0.25 * W * mid$lon))]
+bar_x0 <- ax + 0.06 * W; bar_x1 <- bar_x0 + bar_m / mid$lon
+
+fig2 <- ggplot() +
+  geom_sf(data = f2_ring, fill = NA, colour = "grey40", linewidth = 0.4, linetype = "22") +
+  geom_sf(data = f2_trees, aes(size = dbh_cm, colour = disease_sep), shape = 16, alpha = 0.95) +
+  geom_sf(data = f2_trees, aes(size = dbh_cm), shape = 21, fill = NA, colour = "grey15",
+          stroke = 0.3, show.legend = FALSE) +
+  geom_sf(data = f2_soil, aes(shape = "Soil-collection point"), size = 3.2,
+          fill = "#17becf", colour = "black", stroke = 0.6) +
+  geom_sf(data = f2_center, shape = 3, size = 3.4, colour = "grey40", stroke = 0.9) +
+  scale_colour_gradient(low = "white", high = "#08306b", limits = c(1, 6), breaks = 1:6,
+                        name = "Stem disease score\n(September, 1-6)") +
+  scale_size_continuous(range = c(1.4, 6), breaks = c(2, 5, 10, 20, 30), name = "Stem DBH (cm)") +
+  scale_shape_manual(values = c("Soil-collection point" = 23), name = NULL) +
+  guides(colour = guide_colourbar(order = 1, barheight = grid::unit(6, "lines")),
+         size = guide_legend(order = 2), shape = guide_legend(order = 3)) +
+  annotate("segment", x = ax, xend = ax, y = ay0, yend = ay1, linewidth = 0.8, colour = "grey15",
+           arrow = grid::arrow(length = grid::unit(0.09, "inches"), type = "closed")) +
+  annotate("text", x = ax, y = ay1, label = "N", vjust = -0.4, size = 3.4, fontface = "bold",
+           colour = "grey15") +
+  annotate("segment", x = bar_x0, xend = bar_x1, y = ay0, yend = ay0, linewidth = 1, colour = "grey15") +
+  annotate("text", x = c(bar_x0, bar_x1), y = ay0, label = c("0", paste(bar_m, "m")),
+           vjust = 2.1, size = 3.0, colour = "grey15") +
+  coord_sf(xlim = c(bb[["xmin"]], bb[["xmax"]]), ylim = c(bb[["ymin"]], bb[["ymax"]]),
+           expand = FALSE, crs = 4326) +
+  labs(x = NULL, y = NULL) +
+  theme_void(base_size = 13) +
+  theme(legend.position = "right",
+        plot.background = element_rect(fill = "white", colour = NA),
+        plot.margin = margin(6, 8, 6, 6))
+
+f2_aspect <- (W * mid$lon) / (H * mid$lat)
+ggsave(file.path(FIG_DIR, "figure2_control_plot_map.png"), fig2,
+       width = 10, height = (10 - 3) / f2_aspect + 0.15, dpi = 300, bg = "white")
+fig2
+```
+
+## Figure 3
+
+```{r figure3, fig.width = 13.5, fig.height = 11.5}
+GRID_STEP <- 0.2
+tp <- data.frame(label = c("May\n(pre-inoculation)", "July\n(2 months after inoculation)",
+                           "September\n(4 months after inoculation)"),
+                 score_col = c("disease_initial", "disease_2_mai", "disease_4_mai"),
+                 audpc_col = c(NA, "audpc_2mai", "audpc_4mai"))
+tp$label <- factor(tp$label, levels = tp$label)
+
+ani_field <- function(stems, gx, gy, audpc_col) {
+  if (is.na(audpc_col)) return(rep(0, length(gx)))
+  w <- stems[[audpc_col]] * stems$dbh_cm^ALPHA
+  d <- pmax(sqrt(outer(gx, stems$tx, `-`)^2 + outer(gy, stems$ty, `-`)^2), DIST_FLOOR)
+  as.numeric(exp(-BETA * d) %*% w)
+}
+
+stations <- soil %>% distinct(plot, sx, sy)
+map_half <- ceiling(max(abs(c(trees$tx, trees$ty, stations$sx, stations$sy)))) + 1
+grid_xy  <- expand.grid(x = seq(-map_half, map_half, by = GRID_STEP),
+                        y = seq(-map_half, map_half, by = GRID_STEP))
+
+field_df <- stem_df <- soil_df <- list()
+for (p in names(PLOT_LABEL)) {
+  st <- trees[trees$Plot == p, ]; so <- stations[stations$plot == p, ]
+  for (i in seq_len(nrow(tp))) {
+    ac <- tp$audpc_col[i]
+    field_df[[length(field_df) + 1]] <- transform(grid_xy, ani = ani_field(st, grid_xy$x, grid_xy$y, ac),
+                                                  plot = p, tpt = tp$label[i])
+    stem_df[[length(stem_df) + 1]] <- data.frame(x = st$tx, y = st$ty, dbh_cm = st$dbh_cm,
+                                                 disease_score = st[[tp$score_col[i]]],
+                                                 plot = p, tpt = tp$label[i])
+    soil_df[[length(soil_df) + 1]] <- data.frame(
+      x = so$sx, y = so$sy, plot = p, tpt = tp$label[i],
+      ani = if (is.na(ac)) 0 else mapply(function(x, y) ani_at(p, x, y, ac), so$sx, so$sy))
+  }
+}
+lab_plot <- function(d) mutate(d, plot_label = factor(unname(PLOT_LABEL[plot]), levels = PLOT_ORDER))
+field_all <- lab_plot(bind_rows(field_df)); stem_all <- lab_plot(bind_rows(stem_df))
+soil_all  <- lab_plot(bind_rows(soil_df))
+
+ring <- data.frame(x = 10 * cos(seq(0, 2 * pi, length.out = 181)),
+                   y = 10 * sin(seq(0, 2 * pi, length.out = 181)))
+
+fig3 <- ggplot() +
+  geom_raster(data = field_all, aes(x, y, fill = ani)) +
+  scale_fill_viridis_c(option = "magma", name = expression(ANI[disease]),
+                       limits = c(0, max(field_all$ani))) +
+  geom_path(data = ring, aes(x, y), colour = "grey75", linetype = "dashed", linewidth = 0.4) +
+  geom_hline(yintercept = 0, colour = "grey80", linewidth = 0.25) +
+  geom_vline(xintercept = 0, colour = "grey80", linewidth = 0.25) +
+  geom_point(data = stem_all, aes(x, y, size = dbh_cm, colour = disease_score), shape = 16, alpha = 0.95) +
+  geom_point(data = stem_all, aes(x, y, size = dbh_cm), shape = 21, fill = NA, colour = "grey20", stroke = 0.3) +
+  scale_colour_gradient(low = "white", high = "#08306b", limits = c(1, 6), breaks = 1:6,
+                        name = "Tree disease\nscore (1-6)") +
+  scale_size_continuous(range = c(1, 5), breaks = c(2, 5, 10, 20), name = "Stem DBH (cm)") +
+  geom_point(data = soil_all, aes(x, y, shape = "Soil-sample site"), size = 3.0,
+             fill = "#17becf", colour = "black", stroke = 0.6) +
+  scale_shape_manual(values = c("Soil-sample site" = 23), name = NULL) +
+  geom_label_repel(data = soil_all, aes(x, y, label = round(ani)), size = 3.6, colour = "black",
+                   fill = "white", alpha = 0.9, label.padding = grid::unit(0.14, "lines"),
+                   label.size = 0.2, segment.colour = "grey25", segment.size = 0.3,
+                   min.segment.length = 0, box.padding = 0.5, point.padding = 0.4, force = 2,
+                   max.overlaps = Inf, seed = 1) +
+  facet_grid(plot_label ~ tpt) +
+  coord_fixed(xlim = c(-map_half, map_half), ylim = c(-map_half, map_half)) +
+  labs(x = "East of plot center (m)", y = "North of plot center (m)") +
+  guides(fill = guide_colourbar(order = 1, barheight = grid::unit(7, "lines")),
+         colour = guide_colourbar(order = 2, barheight = grid::unit(7, "lines")),
+         size = guide_legend(order = 3), shape = guide_legend(order = 4)) +
+  theme_ms(base_size = 15, legend = "right") +
+  theme(panel.grid = element_blank())
+
+ggsave(file.path(FIG_DIR, "figure3_disease_influence_map.png"), fig3, width = 13.5, height = 11.5, dpi = 200)
+fig3
+```
+
+Station labels in Figure 3 equal the time-matched index used in the models:
+
+```{r figure3_check}
+chk3 <- soil_all %>% filter(tpt != levels(tp$label)[1]) %>%
+  mutate(month = ifelse(grepl("^July", tpt), "july", "september")) %>%
+  inner_join(dat %>% transmute(plot = as.character(plot), month = as.character(month),
+                               x = sx, y = sy, ani_tm),
+             by = c("plot", "month", "x", "y"))
+stopifnot(nrow(chk3) == 30, max(abs(chk3$ani - chk3$ani_tm)) < 1e-9)
+```
+
+## Figure 4
+
+Partial residuals: response after removing fitted plot, month, and station effects, with the fitted slope and 95% band (germination back-transformed from the logit scale).
+
+```{r figure4, fig.width = 10.5, fig.height = 13.2}
+RESP_AXIS <- c(length = "Total seedling length (mm)", ratio = "Root-to-shoot ratio",
+               germination = "Germination (proportion)")
+mu <- mean(dat$ani_tm); sdv <- sd(dat$ani_tm)
+
+partial_panel <- function(d, s, r) {
+  if (r == "germination") {
+    m   <- glmmTMB(cbind(germ, fail) ~ plot + month + z_ani + (1 | station),
+                   family = betabinomial, data = d)
+    co  <- summary(m)$coefficients$cond["z_ani", ]
+    p   <- co[["Pr(>|z|)"]]; q <- qnorm(0.975)
+    eta <- predict(m, type = "link")
+    ylk <- log((d$germ + 0.5) / (d$fail + 0.5))
+    inv <- plogis
+  } else {
+    m   <- lmerTest::lmer(y ~ plot + month + z_ani + (1 | station), data = d, REML = TRUE)
+    co  <- summary(m, ddf = "Satterthwaite")$coefficients["z_ani", ]
+    p   <- co[["Pr(>|t|)"]]; q <- qt(0.975, co[["df"]])
+    eta <- fitted(m)
+    ylk <- d$y
+    inv <- identity
+  }
+  b <- co[["Estimate"]]; se <- co[["Std. Error"]]
+  zbar <- mean(d$z_ani); c0 <- mean(eta)
+  zg   <- seq(min(d$z_ani), max(d$z_ani), length.out = 100)
+  lin  <- c0 + b * (zg - zbar); hw <- q * se * abs(zg - zbar)
+  list(pts  = data.frame(ani_tm = d$ani_tm, month = d$month, plot = d$plot,
+                         y = inv((ylk - eta) + b * (d$z_ani - zbar) + c0)),
+       line = data.frame(ani_tm = zg * sdv + mu, fit = inv(lin), lo = inv(lin - hw), hi = inv(lin + hw)),
+       b = b, p = p)
+}
+
+pfmt <- function(p) if (p < 0.001) "p < 0.001" else sprintf("p = %.3f", p)
+panel_levels <- as.vector(t(outer(unname(SP_COMMON), unname(RESP_AXIS), paste, sep = "\n")))
+
+pts <- lines <- annot <- chk4 <- data.frame()
+for (s in SPECIES) for (r in names(RESPONSES)) {
+  f  <- suppressMessages(suppressWarnings(partial_panel(response_data(dat, s, r), s, r)))
+  pl <- factor(paste(SP_COMMON[[s]], RESP_AXIS[[r]], sep = "\n"), levels = panel_levels)
+  pts   <- rbind(pts,   cbind(f$pts,  panel = pl))
+  lines <- rbind(lines, cbind(f$line, panel = pl))
+  annot <- rbind(annot, data.frame(panel = pl, label = sprintf("slope %+.3f / SD\n%s", f$b, pfmt(f$p))))
+  chk4  <- rbind(chk4,  data.frame(species = s, response = r, b = f$b, p_fig = f$p))
+}
+chk4 <- merge(chk4, prim, by = c("species", "response"))
+stopifnot(max(abs(chk4$b - chk4$slope)) < 1e-6, max(abs(chk4$p_fig - chk4$p)) < 1e-6)
+
+pts$plot_label <- factor(unname(PLOT_LABEL[as.character(pts$plot)]), levels = PLOT_ORDER)
+
+fig4 <- ggplot() +
+  geom_ribbon(data = lines, aes(ani_tm, ymin = lo, ymax = hi), fill = "grey55", alpha = 0.25) +
+  geom_line(data = lines, aes(ani_tm, fit), colour = "grey10", linewidth = 0.9) +
+  geom_point(data = pts, aes(ani_tm, y, colour = plot_label, shape = month),
+             size = 2.3, alpha = 0.9, stroke = 0.5) +
+  geom_text(data = annot, aes(label = label), x = Inf, y = Inf, hjust = 1.05, vjust = 1.12,
+            size = 3.6, colour = "grey10", lineheight = 0.95) +
+  facet_wrap(~ panel, ncol = 3, scales = "free_y") +
+  scale_colour_manual(values = PLOT_COLORS, name = "Plot") +
+  scale_shape_manual(values = MONTH_SHAPES, name = "Sampling month",
+                     labels = c(may = "May", july = "July", september = "September")) +
+  labs(x = LAB_ANI, y = "Partial residual (plot, month and station effects removed)") +
+  guides(colour = guide_legend(nrow = 1, order = 1), shape = guide_legend(nrow = 1, order = 2)) +
+  theme_ms(base_size = 14) +
+  theme(strip.text = element_text(size = rel(0.82), face = "bold", colour = "grey10",
+                                  lineheight = 0.95, margin = margin(4, 4, 4, 4)),
+        panel.spacing = unit(0.8, "lines"))
+
+ggsave(file.path(FIG_DIR, "figure4_partial_residuals.png"), fig4, width = 10.5, height = 13.2, dpi = 300)
+fig4
+```
+
+# Supplement: refit excluding the no-fungus control plot
+
+Primary models refit on the formerly attenuated and virulent plots only (10 stations × 3 dates). The index is re-standardized within this subset; the kernel is $\alpha$ = `r ALPHA`, $\beta$ = `r BETA` m⁻¹. This section does not alter any value above.
+
+```{r supplement_no_control}
+sub <- droplevels(dat[dat$plot != "no_fungus_control", ])
+sub$z_ani <- as.numeric(scale(sub$ani_tm))
+stopifnot(nrow(sub) == 30, nlevels(sub$station) == 10, nlevels(sub$plot) == 2)
+
+nc <- fit_all(sub)
+kable(nc[, c("species", "response", "family", "n", "slope", "se", "statistic", "p", "dAICc",
+             "station_var", "singular")], digits = 4, row.names = FALSE)
+
+cmp_nc <- merge(prim[, c("species", "response", "n", "slope", "p", "dAICc")],
+                nc[, c("species", "response", "n", "slope", "p", "dAICc")],
+                by = c("species", "response"), suffixes = c("_all", "_no_control"))
+cmp_nc <- cmp_nc[order(match(cmp_nc$species, SPECIES), match(cmp_nc$response, names(RESPONSES))), ]
+kable(cmp_nc, digits = 4, row.names = FALSE)
+```
+
+- Associations with p < 0.05: `r sum(nc$p < 0.05)` of `r nrow(nc)`, all with negative slopes: `r all(nc$slope[nc$p < 0.05] < 0)`.
+- ΔAICc = `r sprintf("%.2f", min(nc$dAICc))` to `r sprintf("%.2f", max(nc$dAICc))`; ΔAICc > 0 in `r sum(nc$dAICc > 0)` of `r nrow(nc)`.
+- Singular fits: `r sum(nc$singular)` of `r nrow(nc)`.
+
+# Session information
+
+```{r session}
+sessionInfo()
+```
